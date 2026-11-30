@@ -544,6 +544,7 @@ class Two_Factor_Core {
 	 * Check if a user action is valid.
 	 *
 	 * @since 0.5.2
+	 * @deprecated 0.18.0 Use two_factor_is_valid_user_action() instead.
 	 *
 	 * @param integer $user_id User ID.
 	 * @param string  $action User action ID.
@@ -551,21 +552,8 @@ class Two_Factor_Core {
 	 * @return boolean
 	 */
 	public static function is_valid_user_action( $user_id, $action ) {
-		$request_nonce_raw = isset( $_REQUEST[ self::USER_SETTINGS_ACTION_NONCE_QUERY_ARG ] ) ? wp_unslash( $_REQUEST[ self::USER_SETTINGS_ACTION_NONCE_QUERY_ARG ] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Value sanitized and then only passed to wp_verify_nonce().
-		if ( ! is_scalar( $request_nonce_raw ) ) {
-			$request_nonce = '';
-		} else {
-			$request_nonce = sanitize_text_field( (string) $request_nonce_raw );
-		}
-
-		if ( ! $user_id || ! $action || ! $request_nonce ) {
-			return false;
-		}
-
-		return wp_verify_nonce(
-			$request_nonce,
-			sprintf( '%d-%s', $user_id, $action )
-		);
+		_deprecated_function( __FUNCTION__, '0.18.0', 'two_factor_is_valid_user_action' );
+		return two_factor_is_valid_user_action( $user_id, $action );
 	}
 
 	/**
@@ -597,11 +585,12 @@ class Two_Factor_Core {
 	 * @return void
 	 */
 	public static function trigger_user_settings_action() {
-		$action_raw = isset( $_REQUEST[ self::USER_SETTINGS_ACTION_QUERY_VAR ] ) ? wp_unslash( $_REQUEST[ self::USER_SETTINGS_ACTION_QUERY_VAR ] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Value sanitized below; nonce verified in is_valid_user_action() before do_action.
-		$action     = ( is_scalar( $action_raw ) && '' !== (string) $action_raw ) ? sanitize_key( (string) $action_raw ) : '';
-		$user_id    = self::current_user_being_edited();
+		$action  = isset( $_REQUEST[ self::USER_SETTINGS_ACTION_QUERY_VAR ] ) && is_scalar( $_REQUEST[ self::USER_SETTINGS_ACTION_QUERY_VAR ] )
+			? sanitize_key( wp_unslash( $_REQUEST[ self::USER_SETTINGS_ACTION_QUERY_VAR ] ) )
+			: '';
+		$user_id = self::current_user_being_edited();
 
-		if ( self::is_valid_user_action( $user_id, $action ) ) {
+		if ( two_factor_is_valid_user_action( $user_id, $action ) ) {
 			/**
 			 * This action is triggered when a valid Two Factor settings
 			 * action is detected and it passes the nonce validation.
@@ -1136,7 +1125,7 @@ class Two_Factor_Core {
 			wp_die( esc_html__( 'Failed to create a login nonce.', 'two-factor' ) );
 		}
 
-		$redirect_to = isset( $_REQUEST['redirect_to'] ) ? esc_url_raw( wp_unslash( $_REQUEST['redirect_to'] ) ) : admin_url(); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Value only used for redirect; auth protected by 2FA login nonce later.
+		$redirect_to = isset( $_REQUEST['redirect_to'] ) ? esc_url_raw( wp_unslash( $_REQUEST['redirect_to'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Value only used for redirect; auth protected by 2FA login nonce later.
 
 		self::login_html( $user, $login_nonce['key'], $redirect_to );
 	}
@@ -1291,7 +1280,7 @@ class Two_Factor_Core {
 		}
 		?>
 
-		<form name="validate_2fa_form" id="loginform" action="<?php echo esc_url( self::login_url( array( 'action' => $action ), 'login_post' ) ); ?>" method="post" autocomplete="off">
+		<form name="validate_2fa_form" id="loginform" action="<?php echo esc_url( self::login_url( array( 'action' => $action ), 'login_post' ) ); ?>" method="post">
 				<input type="hidden" name="provider"      id="provider"      value="<?php echo esc_attr( $provider_key ); ?>">
 				<input type="hidden" name="wp-auth-id"    id="wp-auth-id"    value="<?php echo esc_attr( (string) $user->ID ); ?>">
 				<input type="hidden" name="wp-auth-nonce" id="wp-auth-nonce" value="<?php echo esc_attr( $login_nonce ); ?>">
@@ -1387,15 +1376,14 @@ class Two_Factor_Core {
 			$params = array();
 		}
 
-		$params = urlencode_deep( $params );
-
-		// Compat: Match WordPress's usage of `site_url( wp-login.php )` by always passing the action if known.
-		if ( isset( $params['action'] ) ) {
-			$url = site_url( 'wp-login.php?action=' . $params['action'], $scheme );
+		// Revalidation is for the user already logged in here, so it must not follow `login_url` to another host.
+		if ( isset( $params['action'] ) && 'revalidate_2fa' === $params['action'] ) {
+			$url = site_url( 'wp-login.php?action=revalidate_2fa', $scheme );
 		} else {
-			$url = site_url( 'wp-login.php', $scheme );
+			$url = set_url_scheme( wp_login_url( '', false ), $scheme );
 		}
 
+		$params = urlencode_deep( $params );
 		if ( $params ) {
 			$url = add_query_arg( $params, $url );
 		}
@@ -1717,6 +1705,54 @@ class Two_Factor_Core {
 	}
 
 	/**
+	 * Flag the current user's session as two-factor authenticated once a provider
+	 * has actually been configured for them.
+	 *
+	 * Sessions are normally flagged when a factor is validated while signing in, but
+	 * a user who does not have a second factor yet cannot have done that. Without
+	 * flagging at setup time, enabling two-factor would leave their session
+	 * unflagged, and the revalidation check would lock them out of the very settings
+	 * screen they are still configuring.
+	 *
+	 * Only the current user's own session is ever modified. A session that is already
+	 * flagged is left untouched, so repeat calls cannot push the flag forward and
+	 * extend the revalidation grace period.
+	 *
+	 * @since 0.17.0
+	 *
+	 * @param int    $user_id      The user the provider was set up for.
+	 * @param string $provider_key The key of the provider that was just configured, or an
+	 *                             empty string when the setup itself did not verify a factor.
+	 * @return bool True if the session was updated, false otherwise.
+	 */
+	public static function maybe_mark_current_session_two_factor( int $user_id, string $provider_key = '' ): bool {
+		// Never alter the session of a different user, or of a logged out request.
+		if ( ! $user_id || get_current_user_id() !== $user_id ) {
+			return false;
+		}
+
+		// An already validated session keeps its original timestamp.
+		if ( self::is_current_user_session_two_factor() ) {
+			return false;
+		}
+
+		// Nothing to flag until a provider is enabled and configured for the user.
+		if ( ! self::is_user_using_two_factor( $user_id ) ) {
+			return false;
+		}
+
+		self::update_current_user_session(
+			array(
+				'two-factor-provider' => sanitize_text_field( $provider_key ),
+				'two-factor-login'    => time(),
+			)
+		);
+
+		// Confirm the flag landed, since the session storage returns void.
+		return (bool) self::is_current_user_session_two_factor();
+	}
+
+	/**
 	 * Determine if the current user session can update Two-Factor settings.
 	 *
 	 * @since 0.9.0
@@ -1942,9 +1978,43 @@ class Two_Factor_Core {
 			return;
 		}
 
-		$redirect_to = apply_filters( 'login_redirect', $redirect_to, $redirect_to, $user ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress filter.
+		$redirect_to = self::get_login_redirect_fallback( $redirect_to, $user );
 		wp_safe_redirect( $redirect_to );
 		exit;
+	}
+
+	/**
+	 * Determine the final redirect destination after two-factor authentication.
+	 *
+	 * Mirrors the decision made by wp-login.php: the `login_redirect` filter
+	 * decides the destination, and when it is empty, users without dashboard
+	 * access are sent to their profile or the front end instead, just like a
+	 * non-two-factor login would.
+	 *
+	 * @since 0.18.0
+	 *
+	 * @param string  $redirect_to The requested redirect destination.
+	 * @param WP_User $user        The authenticated user.
+	 * @return string The final redirect destination.
+	 */
+	private static function get_login_redirect_fallback( string $redirect_to, WP_User $user ): string {
+		$redirect_to = apply_filters( 'login_redirect', $redirect_to, $redirect_to, $user ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress filter.
+
+		if ( is_string( $redirect_to ) && ! empty( $redirect_to ) ) {
+			return $redirect_to;
+		}
+
+		// Mirrors the capability-based fallback from the `case 'login'` block
+		// in wp-login.php, applied when no redirect was requested or filtered.
+		if ( is_multisite() && ! get_active_blog_for_user( $user->ID ) && ! is_super_admin( $user->ID ) ) {
+			return user_admin_url();
+		} elseif ( is_multisite() && ! $user->has_cap( 'read' ) ) {
+			return get_dashboard_url( $user->ID );
+		} elseif ( ! $user->has_cap( 'edit_posts' ) ) {
+			return $user->has_cap( 'read' ) ? admin_url( 'profile.php' ) : home_url();
+		}
+
+		return admin_url();
 	}
 
 	/**
@@ -1967,17 +2037,29 @@ class Two_Factor_Core {
 		self::validate_login_form_2fa( $user, $nonce, $provider, $redirect_to, $is_post_request );
 	}
 
-
 	/**
 	 * Display the "Revalidate Two Factor" page.
 	 *
 	 * @since 0.9.0
 	 */
 	public static function login_form_revalidate_2fa() {
-		$nonce           = ( isset( $_REQUEST['wp-auth-nonce'] ) && is_scalar( $_REQUEST['wp-auth-nonce'] ) ) ? sanitize_text_field( wp_unslash( (string) $_REQUEST['wp-auth-nonce'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified in revalidate_login_form_2fa() for POST before processing.
-		$provider        = ! empty( $_REQUEST['provider'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['provider'] ) ) : false; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified in revalidate_login_form_2fa() for POST before processing.
-		$redirect_to     = ! empty( $_REQUEST['redirect_to'] ) ? esc_url_raw( wp_unslash( $_REQUEST['redirect_to'] ) ) : admin_url(); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Nonce verified in revalidate_login_form_2fa() for POST before processing.
-		$is_post_request = isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === strtoupper( $_SERVER['REQUEST_METHOD'] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.MissingUnslash, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- REQUEST_METHOD is not user input.
+		$nonce           = ( isset( $_REQUEST['wp-auth-nonce'] ) && is_scalar( $_REQUEST['wp-auth-nonce'] ) ) ? sanitize_text_field( wp_unslash( (string) $_REQUEST['wp-auth-nonce'] ) ) : '';
+		$provider        = ! empty( $_REQUEST['provider'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['provider'] ) ) : false;
+		$redirect_to     = ! empty( $_REQUEST['redirect_to'] ) ? esc_url_raw( wp_unslash( $_REQUEST['redirect_to'] ) ) : '';
+		$is_post_request = isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === $_SERVER['REQUEST_METHOD'];
+
+		if ( ! is_user_logged_in() ) {
+			wp_safe_redirect( home_url() );
+			exit;
+		}
+
+		$user = wp_get_current_user();
+
+		// Validate the nonce for POST requests. GET requests do not perform actions, and such do not require the nonce (such as the initial request).
+		if ( $is_post_request && ! wp_verify_nonce( $nonce, 'two_factor_revalidate_' . $user->ID ) ) {
+			wp_safe_redirect( home_url() );
+			exit;
+		}
 
 		self::revalidate_login_form_2fa( $nonce, $provider, $redirect_to, $is_post_request );
 		exit;
@@ -2075,7 +2157,7 @@ class Two_Factor_Core {
 			return;
 		}
 
-		$redirect_to = apply_filters( 'login_redirect', $redirect_to, $redirect_to, $user ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core WordPress filter.
+		$redirect_to = self::get_login_redirect_fallback( $redirect_to, $user );
 		wp_safe_redirect( $redirect_to );
 		exit;
 	}
@@ -2130,8 +2212,8 @@ class Two_Factor_Core {
 			return new WP_Error(
 				'two_factor_too_fast',
 				sprintf(
-					/* translators: %s: human-readable time delay until another attempt can be made. */
-					__( 'ERROR: Too many invalid verification codes, you can try again in %s. This limit protects your account against automated attacks.', 'two-factor' ),
+					/* translators: %s: human-readable time until another attempt is allowed, e.g. "2 minutes". */
+					__( 'Too many incorrect verification codes. Please wait %s and reload this page to try again.', 'two-factor' ),
 					human_time_diff( $last_login + $time_delay )
 				)
 			);
@@ -2311,6 +2393,163 @@ class Two_Factor_Core {
 		$message = str_replace( "\t", '', $message );
 
 		return wp_mail( $admin_email, $subject, $message ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_mail_wp_mail -- Plugin sends a single transactional security email to the site admin.
+	}
+
+	/**
+	 * Notify a user by email that their two-factor authentication settings have changed.
+	 *
+	 * Changing a factor can destroy the account's other active sessions, which is
+	 * indistinguishable from an unauthorized logout unless the account owner is told why it
+	 * happened -- especially when an administrator made the change on their behalf. The
+	 * "sessions logged out" statement is only included when `$sessions_destroyed` is true.
+	 *
+	 * Sites can suppress this email with the `two_factor_notify_user_settings_changed` filter.
+	 *
+	 * @since 0.18.0
+	 *
+	 * @param WP_User $user               The user whose two-factor settings changed.
+	 * @param array   $enabled_providers  Provider keys enabled after the change.
+	 * @param array   $existing_providers Provider keys that were enabled before the change.
+	 * @param bool    $sessions_destroyed Whether the change destroyed other sessions for the user.
+	 *
+	 * @return bool `true` if the email was sent, `false` if there was nothing to report, it was filtered out, or it failed.
+	 */
+	public static function notify_user_two_factor_settings_changed( $user, $enabled_providers, $existing_providers, $sessions_destroyed = false ) {
+		$added_keys   = array_values( array_diff( $enabled_providers, $existing_providers ) );
+		$removed_keys = array_values( array_diff( $existing_providers, $enabled_providers ) );
+
+		if ( ! $added_keys && ! $removed_keys ) {
+			return false;
+		}
+
+		/**
+		 * Filters whether to notify a user when their two-factor settings change.
+		 *
+		 * @since 0.18.0
+		 *
+		 * @param bool    $notify  Whether to send the notification. Default true.
+		 * @param WP_User $user    The user whose two-factor settings changed.
+		 * @param array   $added   Provider keys that were newly enabled.
+		 * @param array   $removed Provider keys that were disabled.
+		 */
+		if ( ! apply_filters( 'two_factor_notify_user_settings_changed', true, $user, $added_keys, $removed_keys ) ) {
+			return false;
+		}
+
+		$switched_locale     = switch_to_user_locale( $user->ID );
+		$supported_providers = self::get_supported_providers_for_user( $user->ID );
+
+		$label_for_key = static function ( $provider_key ) use ( $supported_providers ) {
+			return isset( $supported_providers[ $provider_key ] ) ? $supported_providers[ $provider_key ]->get_label() : $provider_key;
+		};
+
+		$changes = array();
+
+		if ( $added_keys ) {
+			$changes[] = sprintf(
+				/* translators: %s: comma-separated list of two-factor method names that were activated. */
+				__( 'Activated: %s', 'two-factor' ),
+				implode( ', ', array_map( $label_for_key, $added_keys ) )
+			);
+		}
+
+		if ( $removed_keys ) {
+			$changes[] = sprintf(
+				/* translators: %s: comma-separated list of two-factor method names that were deactivated. */
+				__( 'Deactivated: %s', 'two-factor' ),
+				implode( ', ', array_map( $label_for_key, $removed_keys ) )
+			);
+		}
+
+		$self_change = get_current_user_id() === $user->ID;
+
+		if ( $sessions_destroyed ) {
+			if ( $self_change ) {
+				// The current session is kept; only the other sessions are destroyed.
+				$changes[] = __( 'All other open sessions have been logged out.', 'two-factor' );
+			} else {
+				$changes[] = __( 'All open sessions have been logged out.', 'two-factor' );
+			}
+		}
+
+		$site_name = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+
+		$message_parts = array(
+			sprintf(
+				/* translators: %s: username. */
+				__( 'Hello %s,', 'two-factor' ),
+				$user->user_login
+			),
+			sprintf(
+				/* translators: %s: site URL. */
+				__( 'This notice confirms that the two-factor authentication methods on your account at %s were just changed.', 'two-factor' ),
+				home_url()
+			),
+		);
+
+		if ( $self_change ) {
+			$closing_parts = array(
+				__( 'If you made this change yourself, no further action is needed.', 'two-factor' ),
+				sprintf(
+					/* translators: %s: URL to the account's security settings. */
+					__( 'If you did NOT make this change, someone else may have access to your account. Please review your security settings at %s and change your password immediately.', 'two-factor' ),
+					admin_url( 'profile.php' )
+				),
+			);
+		} else {
+			$closing_parts = array(
+				__( 'This change was made by a site administrator.', 'two-factor' ),
+				__( 'If you have questions about this change, please contact a site administrator.', 'two-factor' ),
+			);
+		}
+
+		$message_parts = array_merge(
+			$message_parts,
+			$changes,
+			$closing_parts,
+			array(
+				__( 'This is an automated notification. If you would like to speak to a site administrator, please contact them directly.', 'two-factor' ),
+				__( 'Regards,', 'two-factor' ),
+				sprintf(
+					/* translators: %s: site name. */
+					__( 'All at %s', 'two-factor' ),
+					$site_name
+				),
+				home_url(),
+			)
+		);
+		$message       = wp_strip_all_tags( implode( "\n\n", $message_parts ) );
+
+		$email = array(
+			'to'      => $user->user_email,
+			'subject' => sprintf(
+				/* translators: %s: site name. */
+				__( '[%s] Your two-factor authentication settings have changed', 'two-factor' ),
+				$site_name
+			),
+			'message' => $message,
+			'headers' => '',
+		);
+
+		/**
+		 * Filters the email sent to a user when their two-factor authentication settings change.
+		 *
+		 * @since 0.18.0
+		 *
+		 * @param array   $email   Used to build wp_mail(). Contains 'to', 'subject', 'message', and 'headers'.
+		 * @param WP_User $user    The user whose two-factor settings changed.
+		 * @param array   $added   Provider keys that were newly enabled.
+		 * @param array   $removed Provider keys that were disabled.
+		 */
+		$email = apply_filters( 'two_factor_settings_changed_email', $email, $user, $added_keys, $removed_keys );
+
+		$sent = wp_mail( $email['to'], $email['subject'], $email['message'], $email['headers'] ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_mail_wp_mail -- Plugin sends a single transactional security email to the affected user.
+
+		if ( $switched_locale ) {
+			restore_previous_locale();
+		}
+
+		return $sent;
 	}
 
 	/**
@@ -2659,6 +2898,11 @@ class Two_Factor_Core {
 	 *
 	 * The caller is responsible for checking the user has permission to do this.
 	 *
+	 * When the provider ends up enabled for the current user, their session is
+	 * flagged as two-factor authenticated, so a user setting up two-factor for
+	 * themselves is not immediately asked to revalidate. See
+	 * maybe_mark_current_session_two_factor().
+	 *
 	 * @since 0.8.0
 	 *
 	 * @param int    $user_id      The ID of the user.
@@ -2676,12 +2920,20 @@ class Two_Factor_Core {
 
 		// Check if this is enabled already.
 		if ( in_array( $new_provider, $enabled_providers ) ) {
+			self::maybe_mark_current_session_two_factor( $user_id );
+
 			return true;
 		}
 
 		$enabled_providers[] = $new_provider;
 
-		return (bool) update_user_meta( $user_id, self::ENABLED_PROVIDERS_USER_META_KEY, $enabled_providers );
+		if ( ! update_user_meta( $user_id, self::ENABLED_PROVIDERS_USER_META_KEY, $enabled_providers ) ) {
+			return false;
+		}
+
+		self::maybe_mark_current_session_two_factor( $user_id );
+
+		return true;
 	}
 
 	/**
@@ -2729,6 +2981,7 @@ class Two_Factor_Core {
 	 * This executes during the `personal_options_update` & `edit_user_profile_update` actions.
 	 *
 	 * @since 0.2.0
+	 * @since 0.18.0 Also emails the account owner via Two_Factor_Core::notify_user_two_factor_settings_changed().
 	 *
 	 * @param int $user_id User ID.
 	 */
@@ -2745,11 +2998,10 @@ class Two_Factor_Core {
 				return;
 			}
 
-			$user                    = self::fetch_user( $user_id );
-			$providers               = self::get_supported_providers_for_user( $user_id );
-			$enabled_providers_input = wp_unslash( $_POST[ self::ENABLED_PROVIDERS_USER_META_KEY ] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Array values are sanitized below.
-			$enabled_providers       = array_map( 'sanitize_text_field', $enabled_providers_input );
-			$existing_providers      = self::get_enabled_providers_for_user( $user_id );
+			$user               = self::fetch_user( $user_id );
+			$providers          = self::get_supported_providers_for_user( $user_id );
+			$enabled_providers  = array_map( 'sanitize_text_field', wp_unslash( $_POST[ self::ENABLED_PROVIDERS_USER_META_KEY ] ) );
+			$existing_providers = self::get_enabled_providers_for_user( $user_id );
 
 			// Enable only the available providers.
 			$enabled_providers = array_intersect_key( $providers, array_flip( $enabled_providers ) );
@@ -2778,7 +3030,7 @@ class Two_Factor_Core {
 			update_user_meta( $user_id, self::ENABLED_PROVIDERS_USER_META_KEY, array_keys( $enabled_providers ) );
 
 			// Primary provider must be enabled.
-			$new_provider = isset( $_POST[ self::PROVIDER_USER_META_KEY ] ) ? sanitize_text_field( wp_unslash( $_POST[ self::PROVIDER_USER_META_KEY ] ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Value sanitized inline.
+			$new_provider = isset( $_POST[ self::PROVIDER_USER_META_KEY ] ) ? sanitize_text_field( wp_unslash( $_POST[ self::PROVIDER_USER_META_KEY ] ) ) : '';
 			if ( ! empty( $new_provider ) && isset( $enabled_providers[ $new_provider ] ) ) {
 				update_user_meta( $user_id, self::PROVIDER_USER_META_KEY, $new_provider );
 			} else {
@@ -2788,14 +3040,10 @@ class Two_Factor_Core {
 			// Have we changed the two-factor settings for the current user? Alter their session metadata.
 			if ( get_current_user_id() === $user_id ) {
 
-				if ( $enabled_providers && ! $existing_providers && ! self::is_current_user_session_two_factor() ) {
-					// We've enabled two-factor from a non-two-factor session, set the key but not the provider, as no provider has been used yet.
-					self::update_current_user_session(
-						array(
-							'two-factor-provider' => '',
-							'two-factor-login'    => time(),
-						)
-					);
+				if ( $enabled_providers && ! $existing_providers ) {
+					// We've enabled two-factor from a non-two-factor session. No provider key is passed,
+					// since saving this form doesn't validate a factor for any particular provider.
+					self::maybe_mark_current_session_two_factor( $user_id );
 				} elseif ( $existing_providers && ! $enabled_providers ) {
 					// We've disabled two-factor, remove session metadata.
 					self::update_current_user_session(
@@ -2808,12 +3056,14 @@ class Two_Factor_Core {
 			}
 
 			// Destroy other sessions if setup 2FA for the first time, or deactivated a provider.
-			if (
+			$sessions_destroyed = (
 				// No providers, enabling one (or more).
 				( ! $existing_providers && $enabled_providers ) ||
 				// Has providers, and is disabling one (or more), but remaining with 2FA.
 				( $existing_providers && $enabled_providers && array_diff( $existing_providers, array_keys( $enabled_providers ) ) )
-			) {
+			);
+
+			if ( $sessions_destroyed ) {
 				if ( get_current_user_id() === $user_id ) {
 					// Keep the current session, destroy others sessions for this user.
 					wp_destroy_other_sessions();
@@ -2822,6 +3072,8 @@ class Two_Factor_Core {
 					WP_Session_Tokens::get_instance( $user_id )->destroy_all();
 				}
 			}
+
+			self::notify_user_two_factor_settings_changed( $user, array_keys( $enabled_providers ), $existing_providers, $sessions_destroyed );
 		}
 	}
 

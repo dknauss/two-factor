@@ -57,6 +57,13 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 		// Remove the plugin's send_auth_cookies block that filter_authenticate installs,
 		// so it does not leak into subsequent tests that expect cookies to be settable.
 		remove_filter( 'send_auth_cookies', '__return_false', PHP_INT_MAX );
+
+		// get_dummy_user() -- used throughout this file purely as a fixture helper --
+		// goes through user_two_factor_options_update(), which now always emails the
+		// account owner. Without this, mail sent as a side effect of unrelated fixture
+		// setup piles up in the shared mock_sent log and inflates the count for whichever
+		// later test happens to assert on it.
+		reset_phpmailer_instance();
 	}
 
 	/**
@@ -696,6 +703,317 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 				)
 			)
 		);
+	}
+
+	/**
+	 * Verify that login_url() adds the passed parameters to the resulting
+	 * URL exactly as expected — and only when they are present.
+	 *
+	 * Each data set is a pair of (params, expected exact URL).
+	 *
+	 * @covers Two_Factor_Core::login_url
+	 * @dataProvider data_login_url_with_params
+	 *
+	 * @param array  $params         Query args to pass.
+	 * @param string $expected_url   The exact URL expected back.
+	 */
+	public function test_login_url_with_params( $params, $expected_url ) {
+		$this->assertSame( $expected_url, Two_Factor_Core::login_url( $params ) );
+	}
+
+	/**
+	 * Data provider for test_login_url_with_params.
+	 *
+	 * Note: values are encoded by login_url() itself, so the expected URLs
+	 * contain the encoded form of each value.
+	 *
+	 * @return array[]
+	 */
+	public function data_login_url_with_params() {
+		// Derive the base from core's wp_login_url() so the test is portable
+		// across environments and follows the same filter chain as login_url().
+		$base = wp_login_url();
+
+		return array(
+			'no params'                  => array(
+				array(),
+				$base,
+			),
+			'action only'                => array(
+				array( 'action' => 'validate_2fa' ),
+				$base . '?action=validate_2fa',
+			),
+			'redirect_to only'           => array(
+				array( 'redirect_to' => 'https://example.org/wp-admin/' ),
+				$base . '?redirect_to=https%3A%2F%2Fexample.org%2Fwp-admin%2F',
+			),
+			'action and redirect_to'     => array(
+				array(
+					'action'      => 'validate_2fa',
+					'redirect_to' => 'https://example.org/wp-admin/',
+				),
+				$base . '?action=validate_2fa&redirect_to=https%3A%2F%2Fexample.org%2Fwp-admin%2F',
+			),
+			'redirect_to with own query' => array(
+				array( 'redirect_to' => 'https://example.org/target/?foo=1&bar=2' ),
+				$base . '?redirect_to=https%3A%2F%2Fexample.org%2Ftarget%2F%3Ffoo%3D1%26bar%3D2',
+			),
+			'values with special chars'  => array(
+				array(
+					'wp_nonce' => 'abc123',
+					'token'    => 'a b+c/d=',
+				),
+				$base . '?wp_nonce=abc123&token=a+b%2Bc%2Fd%3D',
+			),
+			'rememberme and provider'    => array(
+				array(
+					'rememberme' => '1',
+					'provider'   => 'Two_Factor_Backup_Codes',
+				),
+				$base . '?rememberme=1&provider=Two_Factor_Backup_Codes',
+			),
+			'params order is preserved'  => array(
+				array(
+					'provider' => 'Two_Factor_Email',
+					'wp_nonce' => 'abc123',
+				),
+				$base . '?provider=Two_Factor_Email&wp_nonce=abc123',
+			),
+		);
+	}
+
+	/**
+	 * Verify the login URL includes redirect_to only when passed.
+	 *
+	 * @covers Two_Factor_Core::login_url
+	 */
+	public function test_login_url_adds_redirect_to_when_present() {
+		$redirect_to = 'https://example.org/some/target/?foo=1';
+
+		$url = Two_Factor_Core::login_url(
+			array(
+				'action'      => 'validate_2fa',
+				'redirect_to' => $redirect_to,
+			)
+		);
+
+		$this->assertStringContainsString( 'wp-login.php', $url );
+		$this->assertStringContainsString( 'action=validate_2fa', $url );
+		$this->assertStringContainsString( 'redirect_to=' . rawurlencode( $redirect_to ), $url );
+
+		// Without params, no redirect_to should be present.
+		$this->assertStringNotContainsString( 'redirect_to', Two_Factor_Core::login_url() );
+	}
+
+	/**
+	 * Verify that revalidation URLs stay on the current site when the login URL is filtered.
+	 *
+	 * @covers Two_Factor_Core::login_url
+	 */
+	public function test_login_url_keeps_revalidation_on_current_site() {
+		$filter_login_url = static function () {
+			return 'https://login.example.org/';
+		};
+		add_filter( 'login_url', $filter_login_url );
+
+		$validate_url   = Two_Factor_Core::login_url( array( 'action' => 'validate_2fa' ) );
+		$revalidate_url = Two_Factor_Core::login_url(
+			array(
+				'action'        => 'revalidate_2fa',
+				'interim-login' => 1,
+				'provider'      => 'Two_Factor_Totp',
+			)
+		);
+
+		remove_filter( 'login_url', $filter_login_url );
+
+		$this->assertSame( set_url_scheme( 'https://login.example.org/?action=validate_2fa', 'login' ), $validate_url );
+		$this->assertSame(
+			site_url( 'wp-login.php?action=revalidate_2fa&interim-login=1&provider=Two_Factor_Totp', 'login' ),
+			$revalidate_url
+		);
+	}
+
+	/**
+	 * Call the private get_login_redirect_fallback() via reflection.
+	 *
+	 * @param string  $redirect_to The requested redirect destination.
+	 * @param WP_User $user        The user to decide the fallback for.
+	 * @return string The final redirect destination.
+	 */
+	private function call_login_redirect_fallback( $redirect_to, WP_User $user ) {
+		$method = new ReflectionMethod( Two_Factor_Core::class, 'get_login_redirect_fallback' );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$method->setAccessible( true );
+		}
+		return $method->invoke( null, $redirect_to, $user );
+	}
+
+	/**
+	 * Verify that the post-2FA redirect mirrors the wp-login.php decision.
+	 *
+	 * @covers Two_Factor_Core::get_login_redirect_fallback
+	 * @dataProvider data_get_login_redirect_fallback
+	 *
+	 * @param string $redirect_to The requested redirect destination.
+	 * @param string $role        The role to create the test user with.
+	 * @param string $expected    The expected final redirect destination.
+	 */
+	public function test_get_login_redirect_fallback( $redirect_to, $role, $expected ) {
+		$user_id = self::factory()->user->create( array( 'role' => $role ) );
+		$user    = new WP_User( $user_id );
+
+		$this->assertSame( $expected, $this->call_login_redirect_fallback( $redirect_to, $user ) );
+	}
+
+	/**
+	 * Data provider for test_get_login_redirect_fallback.
+	 *
+	 * Mirrors the capability-based fallback from wp-login.php.
+	 *
+	 * @return array[]
+	 */
+	public function data_get_login_redirect_fallback() {
+		return array(
+			'author, empty redirect'         => array(
+				'',
+				'author',
+				admin_url(),
+			),
+			'subscriber, empty redirect'     => array(
+				'',
+				'subscriber',
+				admin_url( 'profile.php' ),
+			),
+			'subscriber, wp-admin/ redirect' => array(
+				'wp-admin/',
+				'subscriber',
+				'wp-admin/',
+			),
+			'subscriber, plain admin URL'    => array(
+				admin_url(),
+				'subscriber',
+				admin_url(),
+			),
+			'author, custom URL kept'        => array(
+				'https://example.org/custom/',
+				'author',
+				'https://example.org/custom/',
+			),
+		);
+	}
+
+	/**
+	 * Verify that users without the read capability are sent to the front end.
+	 *
+	 * @covers Two_Factor_Core::get_login_redirect_fallback
+	 */
+	public function test_get_login_redirect_fallback_without_read_cap() {
+		$user_id = self::factory()->user->create( array( 'role' => 'subscriber' ) );
+		$user    = new WP_User( $user_id );
+
+		// Strip the role-granted read capability for this check.
+		$strip_read = static function ( $caps ) {
+			unset( $caps['read'] );
+			return $caps;
+		};
+		add_filter( 'user_has_cap', $strip_read );
+
+		$result = $this->call_login_redirect_fallback( '', $user );
+
+		remove_filter( 'user_has_cap', $strip_read );
+
+		// Core sends users without the read capability to the front end on
+		// single site, and to their network dashboard on multisite.
+		if ( is_multisite() ) {
+			$this->assertSame( get_dashboard_url( $user_id ), $result );
+		} else {
+			$this->assertSame( home_url(), $result );
+		}
+	}
+
+	/**
+	 * Verify that a successful 2FA validation with no redirect_to uses the
+	 * wp-login.php capability-based fallback for the final destination.
+	 *
+	 * @covers Two_Factor_Core::validate_login_form_2fa
+	 */
+	public function test_validate_2fa_redirect_uses_login_redirect_fallback() {
+		// get_dummy_user() creates a subscriber: no edit_posts, but read.
+		$user        = $this->get_dummy_user( array( 'Two_Factor_Dummy' => 'Two_Factor_Dummy' ) );
+		$login_nonce = Two_Factor_Core::create_login_nonce( $user->ID );
+		$this->assertNotFalse( $login_nonce );
+
+		$redirect_url = $this->do_redirect_callable(
+			function () use ( $user, $login_nonce ) {
+				Two_Factor_Core::validate_login_form_2fa( $user, $login_nonce['key'], 'Two_Factor_Dummy', '', true );
+			}
+		);
+
+		$this->assertSame( admin_url( 'profile.php' ), $redirect_url, 'A subscriber should be sent to their profile, mirroring core.' );
+
+		$this->clean_dummy_user();
+	}
+
+	/**
+	 * Verify that the core login_redirect filter decides the final destination
+	 * after 2FA, even when no redirect_to was passed.
+	 *
+	 * @covers Two_Factor_Core::validate_login_form_2fa
+	 */
+	public function test_validate_2fa_redirect_respects_login_redirect_filter() {
+		$custom_destination = 'https://example.org/custom-destination/';
+
+		add_filter(
+			'login_redirect',
+			static function () use ( $custom_destination ) {
+				return $custom_destination;
+			},
+			10,
+			3
+		);
+
+		$user        = $this->get_dummy_user( array( 'Two_Factor_Dummy' => 'Two_Factor_Dummy' ) );
+		$login_nonce = Two_Factor_Core::create_login_nonce( $user->ID );
+		$this->assertNotFalse( $login_nonce );
+
+		$redirect_url = $this->do_redirect_callable(
+			function () use ( $user, $login_nonce ) {
+				Two_Factor_Core::validate_login_form_2fa( $user, $login_nonce['key'], 'Two_Factor_Dummy', '', true );
+			}
+		);
+
+		remove_all_filters( 'login_redirect' );
+
+		$this->assertSame( $custom_destination, $redirect_url, 'The login_redirect filter should decide the destination.' );
+
+		$this->clean_dummy_user();
+	}
+
+	/**
+	 * Verify that revalidation without redirect_to uses the wp-login.php
+	 * capability-based fallback for the final destination.
+	 *
+	 * @covers Two_Factor_Core::revalidate_login_form_2fa
+	 */
+	public function test_revalidate_2fa_redirect_uses_login_redirect_fallback() {
+		// get_dummy_user() creates a subscriber: no edit_posts, but read.
+		$user = $this->get_dummy_user( array( 'Two_Factor_Dummy' => 'Two_Factor_Dummy' ) );
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
+
+		$login_nonce = wp_create_nonce( 'two_factor_revalidate_' . $user->ID );
+
+		$redirect_url = $this->do_redirect_callable(
+			function () use ( $login_nonce ) {
+				Two_Factor_Core::revalidate_login_form_2fa( $login_nonce, 'Two_Factor_Dummy', '', true );
+			}
+		);
+
+		$this->assertSame( admin_url( 'profile.php' ), $redirect_url, 'A subscriber should be sent to their profile, mirroring core.' );
+
+		$this->clean_dummy_user();
 	}
 
 	/**
@@ -1921,6 +2239,118 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Validate that configuring a provider flags the current session as two-factor.
+	 *
+	 * @covers Two_Factor_Core::maybe_mark_current_session_two_factor()
+	 */
+	public function test_maybe_mark_current_session_two_factor() {
+		$user = self::factory()->user->create_and_get();
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
+
+		// The session is not two-factor yet, and the user has no provider.
+		$this->assertFalse( Two_Factor_Core::is_current_user_session_two_factor() );
+		$this->assertFalse( Two_Factor_Core::maybe_mark_current_session_two_factor( $user->ID, 'Two_Factor_Dummy' ) );
+
+		// Enable the provider outside of the user's own session, since enabling a
+		// provider for the current user flags their session on its own.
+		wp_set_current_user( 0 );
+		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
+
+		$this->assertTrue( Two_Factor_Core::maybe_mark_current_session_two_factor( $user->ID, 'Two_Factor_Dummy' ) );
+
+		$session = Two_Factor_Core::get_current_user_session();
+		$this->assertArrayHasKey( 'two-factor-login', $session );
+		$this->assertEquals( 'Two_Factor_Dummy', $session['two-factor-provider'] );
+		$this->assertGreaterThan( time() - MINUTE_IN_SECONDS, $session['two-factor-login'] );
+
+		// The user can now update their settings without revalidating.
+		$this->assertTrue( Two_Factor_Core::current_user_can_update_two_factor_options() );
+		$this->assertTrue( Two_Factor_Core::current_user_can_update_two_factor_options( 'save' ) );
+	}
+
+	/**
+	 * Validate that enabling a provider for the current user flags their session
+	 * as two-factor without recording a validated provider.
+	 *
+	 * @covers Two_Factor_Core::enable_provider_for_user()
+	 * @covers Two_Factor_Core::maybe_mark_current_session_two_factor()
+	 */
+	public function test_enable_provider_for_user_marks_current_session_two_factor() {
+		$user = self::factory()->user->create_and_get();
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
+
+		$this->assertFalse( Two_Factor_Core::is_current_user_session_two_factor() );
+
+		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
+
+		$session = Two_Factor_Core::get_current_user_session();
+		$this->assertArrayHasKey( 'two-factor-login', $session );
+		$this->assertGreaterThan( time() - MINUTE_IN_SECONDS, $session['two-factor-login'] );
+
+		// No factor is validated by enabling a provider, so none is recorded.
+		$this->assertEquals( '', $session['two-factor-provider'] );
+
+		// The user can now update their settings without revalidating.
+		$this->assertTrue( Two_Factor_Core::current_user_can_update_two_factor_options() );
+		$this->assertTrue( Two_Factor_Core::current_user_can_update_two_factor_options( 'save' ) );
+	}
+
+	/**
+	 * Validate that another user's session is never flagged.
+	 *
+	 * @covers Two_Factor_Core::maybe_mark_current_session_two_factor()
+	 */
+	public function test_maybe_mark_current_session_two_factor_ignores_other_users() {
+		$current_user = self::factory()->user->create_and_get();
+		$other_user   = self::factory()->user->create_and_get();
+
+		wp_set_current_user( $current_user->ID );
+		wp_set_auth_cookie( $current_user->ID );
+
+		Two_Factor_Core::enable_provider_for_user( $other_user->ID, 'Two_Factor_Dummy' );
+
+		$this->assertFalse( Two_Factor_Core::maybe_mark_current_session_two_factor( $other_user->ID, 'Two_Factor_Dummy' ) );
+		$this->assertFalse( Two_Factor_Core::is_current_user_session_two_factor() );
+	}
+
+	/**
+	 * Validate that an existing two-factor session keeps its original timestamp.
+	 *
+	 * @covers Two_Factor_Core::maybe_mark_current_session_two_factor()
+	 */
+	public function test_maybe_mark_current_session_two_factor_keeps_existing_time() {
+		$user = self::factory()->user->create_and_get();
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
+
+		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
+		Two_Factor_Core::update_current_user_session(
+			array(
+				'two-factor-provider' => 'Two_Factor_Dummy',
+				'two-factor-login'    => time() - HOUR_IN_SECONDS,
+			)
+		);
+
+		$existing_time = Two_Factor_Core::is_current_user_session_two_factor();
+
+		$this->assertFalse( Two_Factor_Core::maybe_mark_current_session_two_factor( $user->ID, 'Two_Factor_Dummy' ) );
+
+		// The grace period is not extended by a repeated setup request.
+		$this->assertEquals( $existing_time, Two_Factor_Core::is_current_user_session_two_factor() );
+
+		$session = Two_Factor_Core::get_current_user_session();
+		$this->assertEquals( 'Two_Factor_Dummy', $session['two-factor-provider'] );
+	}
+
+	/**
 	 * Validate that a non-2fa login doesn't set the session two-factor data.
 	 *
 	 * @covers Two_Factor_Core::is_current_user_session_two_factor()
@@ -2114,6 +2544,41 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Validate that logging in with the last recovery code redirects to the recovery codes
+	 * section of the profile instead of the requested redirect.
+	 *
+	 * @covers Two_Factor_Core::validate_login_form_2fa()
+	 * @covers Two_Factor_Backup_Codes::maybe_redirect_to_regenerate_codes
+	 */
+	public function test_validate_login_form_2fa_redirects_to_regenerate_codes_after_last_code() {
+		$user     = self::factory()->user->create_and_get();
+		$provider = Two_Factor_Backup_Codes::get_instance();
+		$codes    = $provider->generate_codes( $user, array( 'number' => 2 ) );
+		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Backup_Codes' );
+
+		$log_in_with_code = function ( $code ) use ( $user ) {
+			$login_nonce                        = Two_Factor_Core::create_login_nonce( $user->ID );
+			$_REQUEST['two-factor-backup-code'] = $code;
+
+			return $this->do_redirect_callable(
+				function () use ( $user, $login_nonce ) {
+					Two_Factor_Core::validate_login_form_2fa( $user, $login_nonce['key'], 'Two_Factor_Backup_Codes', admin_url( 'edit.php' ), true );
+				}
+			);
+		};
+
+		// One code left, keep the requested redirect.
+		$this->assertSame( admin_url( 'edit.php' ), $log_in_with_code( $codes[0] ) );
+
+		// Last code used, send them to regenerate.
+		$this->assertSame( get_edit_profile_url( $user->ID ) . '#two-factor-backup-codes', $log_in_with_code( $codes[1] ) );
+
+		unset( $_REQUEST['two-factor-backup-code'] );
+		remove_all_filters( 'login_redirect' );
+		reset_phpmailer_instance();
+	}
+
+	/**
 	 * Test current user can update two factor options functionality.
 	 *
 	 * @covers Two_Factor_Core::current_user_can_update_two_factor_options()
@@ -2131,8 +2596,14 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 		// Logged in, no 2FA setup.
 		$this->assertTrue( Two_Factor_Core::current_user_can_update_two_factor_options() );
 
-		// Manually setup 2FA, but not through the User Options API, such that the above session is not-2fa.
+		// Manually setup 2FA, but not through the User Options API, such that the
+		// next session below is not-2fa. Enabling a provider for the current user
+		// flags their session on its own, so this happens before the session starts.
+		wp_set_current_user( 0 );
 		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
+
+		wp_set_current_user( $user->ID );
+		wp_set_auth_cookie( $user->ID );
 
 		// Logged in, user has 2FA, session has no 2FA.
 		$this->assertFalse( Two_Factor_Core::current_user_can_update_two_factor_options() );
@@ -2554,6 +3025,260 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Validate that the account owner is emailed when their own two-factor settings change,
+	 * regardless of whether that particular change happened to destroy other sessions.
+	 *
+	 * @covers Two_Factor_Core::user_two_factor_options_update
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_user_notified_when_own_two_factor_settings_change() {
+		$user = self::factory()->user->create_and_get();
+		wp_set_current_user( $user->ID );
+		// A real session token is required: once the first call below enables the user's first
+		// provider, current_user_can_update_two_factor_options( 'save' ) requires a two-factor-
+		// validated session for every call after that, or user_two_factor_options_update() bails
+		// out before doing anything -- including sending mail.
+		wp_set_auth_cookie( $user->ID );
+
+		$mailer = tests_retrieve_phpmailer_instance();
+
+		$key              = '_nonce_user_two_factor_options';
+		$nonce            = wp_create_nonce( 'user_two_factor_options' );
+		$_POST[ $key ]    = $nonce;
+		$_REQUEST[ $key ] = $nonce;
+
+		$expected_subject = sprintf( '[%s] Your two-factor authentication settings have changed', get_bloginfo( 'name' ) );
+
+		// Enabling the first provider destroys other sessions.
+		$_POST[ Two_Factor_Core::ENABLED_PROVIDERS_USER_META_KEY ] = array(
+			'Two_Factor_Dummy' => 'Two_Factor_Dummy',
+		);
+		Two_Factor_Core::user_two_factor_options_update( $user->ID );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertContains( $user->user_email, $mailer->mock_sent[0]['to'][0] );
+		$this->assertSame( $expected_subject, $mailer->mock_sent[0]['subject'] );
+		$this->assertStringContainsString( 'Activated: Dummy Method', $mailer->mock_sent[0]['body'] );
+		$this->assertStringContainsString( 'All other open sessions have been logged out.', $mailer->mock_sent[0]['body'] );
+		$this->assertStringContainsString( 'did NOT make this change', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+
+		// Adding a second provider while already enabled does NOT destroy other sessions, so the
+		// email must not claim that it did.
+		$mailer = tests_retrieve_phpmailer_instance();
+		$_POST[ Two_Factor_Core::ENABLED_PROVIDERS_USER_META_KEY ] = array(
+			'Two_Factor_Dummy' => 'Two_Factor_Dummy',
+			'Two_Factor_Email' => 'Two_Factor_Email',
+		);
+		Two_Factor_Core::user_two_factor_options_update( $user->ID );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertStringContainsString( 'Activated: Email', $mailer->mock_sent[0]['body'] );
+		$this->assertStringNotContainsString( 'logged out', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+
+		// Disabling every provider doesn't destroy other sessions either.
+		$mailer = tests_retrieve_phpmailer_instance();
+		$_POST[ Two_Factor_Core::ENABLED_PROVIDERS_USER_META_KEY ] = array();
+		Two_Factor_Core::user_two_factor_options_update( $user->ID );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertStringContainsString( 'Deactivated: Email, Dummy Method', $mailer->mock_sent[0]['body'] );
+		$this->assertStringNotContainsString( 'logged out', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+	}
+
+	/**
+	 * Validate that when an administrator changes another user's two-factor settings, the
+	 * notification email goes to the account owner, not the administrator making the change.
+	 *
+	 * @covers Two_Factor_Core::user_two_factor_options_update
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_target_user_notified_when_admin_changes_their_two_factor_settings() {
+		$admin = self::factory()->user->create_and_get( array( 'role' => 'administrator' ) );
+		wp_set_current_user( $admin->ID );
+
+		$user = self::factory()->user->create_and_get();
+
+		$mailer = tests_retrieve_phpmailer_instance();
+
+		$key              = '_nonce_user_two_factor_options';
+		$nonce            = wp_create_nonce( 'user_two_factor_options' );
+		$_POST[ $key ]    = $nonce;
+		$_REQUEST[ $key ] = $nonce;
+
+		$_POST[ Two_Factor_Core::ENABLED_PROVIDERS_USER_META_KEY ] = array(
+			'Two_Factor_Dummy' => 'Two_Factor_Dummy',
+		);
+		Two_Factor_Core::user_two_factor_options_update( $user->ID );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertContains( $user->user_email, $mailer->mock_sent[0]['to'][0] );
+		$this->assertNotContains( $admin->user_email, $mailer->mock_sent[0]['to'][0] );
+
+		reset_phpmailer_instance();
+	}
+
+	/**
+	 * Validate that the settings-changed notification is sent when the enabled providers change,
+	 * that nothing is sent when they did not, and that the
+	 * `two_factor_notify_user_settings_changed` filter can suppress it.
+	 *
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_settings_changed_notification_sent_and_suppressible() {
+		$user = self::factory()->user->create_and_get();
+
+		$mailer = tests_retrieve_phpmailer_instance();
+
+		$sent = Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array() );
+
+		$this->assertTrue( $sent );
+		$this->assertCount( 1, $mailer->mock_sent );
+		reset_phpmailer_instance();
+
+		// No change in enabled providers -- nothing to notify about.
+		$mailer = tests_retrieve_phpmailer_instance();
+		$sent   = Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array( 'Two_Factor_Dummy' ) );
+		$this->assertFalse( $sent );
+		$this->assertCount( 0, $mailer->mock_sent );
+		reset_phpmailer_instance();
+
+		// A site can opt out of the email via the filter.
+		$suppress = static function () {
+			return false;
+		};
+		add_filter( 'two_factor_notify_user_settings_changed', $suppress );
+
+		$mailer = tests_retrieve_phpmailer_instance();
+		$sent   = Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array() );
+		$this->assertFalse( $sent );
+		$this->assertCount( 0, $mailer->mock_sent );
+		reset_phpmailer_instance();
+
+		remove_filter( 'two_factor_notify_user_settings_changed', $suppress );
+	}
+
+	/**
+	 * Validate that the "sessions logged out" statement is only included when sessions were
+	 * actually destroyed, and that the email does not HTML-escape the username (plain-text email).
+	 *
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_settings_changed_notification_sessions_line_and_plain_username() {
+		$user = self::factory()->user->create_and_get();
+		// WordPress sanitizes logins on insert, so set the characters on the in-memory object instead.
+		$user->user_login = "O'Brien & Co";
+
+		$mailer = tests_retrieve_phpmailer_instance();
+		Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array(), false );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertStringNotContainsString( 'logged out', $mailer->mock_sent[0]['body'] );
+		$this->assertStringContainsString( "O'Brien & Co", $mailer->mock_sent[0]['body'] );
+		$this->assertStringNotContainsString( '&#039;', $mailer->mock_sent[0]['body'] );
+		$this->assertStringNotContainsString( '&amp;', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+
+		$mailer = tests_retrieve_phpmailer_instance();
+		Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array(), true );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertStringContainsString( 'logged out', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+	}
+
+	/**
+	 * Validate that when an administrator (not the account owner) makes the change, the email
+	 * uses the administrator wording rather than the self-change "did NOT make this change" text.
+	 *
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_settings_changed_notification_admin_change_wording() {
+		$admin = self::factory()->user->create_and_get( array( 'role' => 'administrator' ) );
+		wp_set_current_user( $admin->ID );
+
+		$user   = self::factory()->user->create_and_get();
+		$mailer = tests_retrieve_phpmailer_instance();
+
+		Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array(), true );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertStringContainsString( 'made by a site administrator', $mailer->mock_sent[0]['body'] );
+		$this->assertStringNotContainsString( 'did NOT make this change', $mailer->mock_sent[0]['body'] );
+		$this->assertStringContainsString( 'All open sessions have been logged out.', $mailer->mock_sent[0]['body'] );
+		reset_phpmailer_instance();
+	}
+
+	/**
+	 * Send settings-change notifications using the recipient's locale and restore the caller's locale.
+	 *
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_settings_changed_notification_uses_recipient_locale() {
+		$available_locales = array_diff( get_available_languages(), array( get_locale() ) );
+		if ( ! $available_locales ) {
+			$this->markTestSkipped( 'An alternate installed locale is required.' );
+		}
+
+		$user             = self::factory()->user->create_and_get();
+		$recipient_locale = reset( $available_locales );
+		update_user_meta( $user->ID, 'locale', $recipient_locale );
+
+		$caller_locale       = get_locale();
+		$notification_locale = null;
+		$filter              = function ( $email ) use ( &$notification_locale ) {
+			$notification_locale = get_locale();
+			return $email;
+		};
+		add_filter( 'two_factor_settings_changed_email', $filter );
+
+		Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array() );
+
+		remove_filter( 'two_factor_settings_changed_email', $filter );
+
+		$this->assertSame( $recipient_locale, $notification_locale );
+		$this->assertSame( $caller_locale, get_locale() );
+	}
+
+	/**
+	 * Validate that the `two_factor_settings_changed_email` filter can customize the email
+	 * content (recipient, subject, message, headers) without being able to suppress it.
+	 *
+	 * @covers Two_Factor_Core::notify_user_two_factor_settings_changed
+	 */
+	public function test_settings_changed_notification_content_is_filterable() {
+		$user = self::factory()->user->create_and_get();
+
+		$mailer = tests_retrieve_phpmailer_instance();
+
+		add_filter(
+			'two_factor_settings_changed_email',
+			function ( $email, $filtered_user, $added, $removed ) use ( $user ) {
+				$this->assertSame( $user->ID, $filtered_user->ID );
+				$this->assertSame( array( 'Two_Factor_Dummy' ), $added );
+				$this->assertSame( array(), $removed );
+
+				$email['subject'] = 'Custom subject';
+
+				return $email;
+			},
+			10,
+			4
+		);
+
+		Two_Factor_Core::notify_user_two_factor_settings_changed( $user, array( 'Two_Factor_Dummy' ), array() );
+
+		remove_all_filters( 'two_factor_settings_changed_email' );
+
+		$this->assertCount( 1, $mailer->mock_sent );
+		$this->assertSame( 'Custom subject', $mailer->mock_sent[0]['subject'] );
+
+		reset_phpmailer_instance();
+	}
+
+	/**
 	 * Test filtering registered providers for user.
 	 */
 	public function test_can_filter_registered_providers_for_user() {
@@ -2753,29 +3478,29 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	/**
 	 * Test is_valid_user_action validates actions correctly.
 	 *
-	 * @covers Two_Factor_Core::is_valid_user_action
+	 * @covers two_factor_is_valid_user_action
 	 */
 	public function test_is_valid_user_action() {
 		$user_id = self::factory()->user->create();
 		$action  = 'test_action';
 
 		// Test without nonce.
-		$this->assertFalse( Two_Factor_Core::is_valid_user_action( $user_id, $action ), 'Action is invalid without nonce' );
+		$this->assertFalse( two_factor_is_valid_user_action( $user_id, $action ), 'Action is invalid without nonce' );
 
 		// Test with invalid nonce.
 		$_REQUEST[ Two_Factor_Core::USER_SETTINGS_ACTION_NONCE_QUERY_ARG ] = 'invalid_nonce';
-		$this->assertFalse( Two_Factor_Core::is_valid_user_action( $user_id, $action ), 'Action is invalid with wrong nonce' );
+		$this->assertFalse( two_factor_is_valid_user_action( $user_id, $action ), 'Action is invalid with wrong nonce' );
 
 		// Test with valid nonce.
 		$nonce = wp_create_nonce( sprintf( '%d-%s', $user_id, $action ) );
 		$_REQUEST[ Two_Factor_Core::USER_SETTINGS_ACTION_NONCE_QUERY_ARG ] = $nonce;
-		$this->assertNotFalse( Two_Factor_Core::is_valid_user_action( $user_id, $action ), 'Action is valid with correct nonce' );
+		$this->assertNotFalse( two_factor_is_valid_user_action( $user_id, $action ), 'Action is valid with correct nonce' );
 
 		// Test with missing user_id.
-		$this->assertFalse( Two_Factor_Core::is_valid_user_action( 0, $action ), 'Action is invalid without user ID' );
+		$this->assertFalse( two_factor_is_valid_user_action( 0, $action ), 'Action is invalid without user ID' );
 
 		// Test with missing action.
-		$this->assertFalse( Two_Factor_Core::is_valid_user_action( $user_id, '' ), 'Action is invalid without action name' );
+		$this->assertFalse( two_factor_is_valid_user_action( $user_id, '' ), 'Action is invalid without action name' );
 
 		// Cleanup.
 		unset( $_REQUEST[ Two_Factor_Core::USER_SETTINGS_ACTION_NONCE_QUERY_ARG ] );
@@ -2799,6 +3524,13 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 
 		// Test with admin editing another user.
 		$admin_id = self::factory()->user->create( array( 'role' => 'administrator' ) );
+
+		// On multisite, `edit_users` is reserved for network super admins, so a
+		// plain site administrator cannot edit another user.
+		if ( is_multisite() ) {
+			grant_super_admin( $admin_id );
+		}
+
 		wp_set_current_user( $admin_id );
 		$_REQUEST['user_id'] = $user_id;
 
@@ -3336,6 +4068,28 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Verify the rate-limit error message does not use alarming language.
+	 *
+	 * "ERROR:" and "automated attacks" are alarming to a legitimate user who
+	 * simply mistyped their code. The message should be calm and actionable.
+	 *
+	 * @covers Two_Factor_Core::process_provider
+	 */
+	public function test_rate_limit_error_message_is_calm_and_actionable() {
+		$user     = self::factory()->user->create_and_get();
+		$provider = Two_Factor_Dummy::get_instance();
+
+		update_user_meta( $user->ID, Two_Factor_Core::USER_FAILED_LOGIN_ATTEMPTS_KEY, 1 );
+		update_user_meta( $user->ID, Two_Factor_Core::USER_RATE_LIMIT_KEY, time() );
+
+		$result  = Two_Factor_Core::process_provider( $provider, $user, true );
+		$message = $result->get_error_message();
+
+		$this->assertStringNotContainsString( 'ERROR:', $message, 'Rate-limit message must not use the ERROR: prefix' );
+		$this->assertStringNotContainsString( 'automated attacks', $message, 'Rate-limit message must not mention automated attacks' );
+	}
+
+	/**
 	 * Verify process_provider() returns WP_Error and increments the failed-attempts
 	 * counter when authentication fails.
 	 *
@@ -3418,12 +4172,14 @@ class Test_ClassTwoFactorCore extends WP_UnitTestCase {
 	 */
 	public function test_rest_api_can_edit_user_revalidation_required() {
 		$user = self::factory()->user->create_and_get();
+
+		// Enable 2FA before the user's session starts, so the session carries no
+		// two-factor metadata and current_user_can_update_two_factor_options( 'save' )
+		// returns false. Enabling for the current user would flag their session.
+		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
+
 		wp_set_current_user( $user->ID );
 		wp_set_auth_cookie( $user->ID );
-
-		// Enable 2FA, but the session carries no two-factor metadata →
-		// current_user_can_update_two_factor_options( 'save' ) returns false.
-		Two_Factor_Core::enable_provider_for_user( $user->ID, 'Two_Factor_Dummy' );
 
 		$result = Two_Factor_Core::rest_api_can_edit_user_and_update_two_factor_options( $user->ID );
 
