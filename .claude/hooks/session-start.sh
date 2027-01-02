@@ -5,10 +5,11 @@
 # PHPUnit need, without Docker (the web sandbox has no Docker daemon, so the
 # wp-env wrappers such as `npm test` cannot run there):
 #
-# - Composer packages come from git sources. The sandbox proxy blocks GitHub
-#   zipball downloads for repositories outside the session, but allows git
-#   clones. phpstan/phpstan has no git source in composer.lock, so its dist zip
-#   is rebuilt from a clone of the locked commit and placed in Composer's cache.
+# - Composer packages come from release zips, which take seconds. If the sandbox
+#   proxy blocks GitHub zipball downloads, the hook falls back to git sources:
+#   full-history clones that take gigabytes and several minutes. phpstan/phpstan
+#   has no git source in composer.lock, so for the fallback its dist zip is
+#   rebuilt from a clone of the locked commit and placed in Composer's cache.
 # - PHPUnit runs against MariaDB and a wordpress-develop checkout, configured
 #   like the wp-env tests environment (WP_DEBUG on).
 #
@@ -34,7 +35,7 @@ if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
 	} >> "$CLAUDE_ENV_FILE"
 fi
 
-# Composer: seed the phpstan/phpstan dist zip, then install from git sources.
+# Fallback only: put a dist zip built from a git clone in Composer's cache.
 seed_dist_from_git() {
 	local name="$1" repo="$2"
 	local url ref key cache_dir target tmp
@@ -53,8 +54,11 @@ seed_dist_from_git() {
 	rm -rf "$tmp"
 }
 
-seed_dist_from_git phpstan/phpstan https://github.com/phpstan/phpstan
-composer install --prefer-source --no-progress
+if ! composer install --prefer-dist --no-progress; then
+	echo "session-start: installing from release zips failed; retrying from git sources." >&2
+	seed_dist_from_git phpstan/phpstan https://github.com/phpstan/phpstan
+	composer install --prefer-source --no-progress
+fi
 
 # npm. --no-save keeps package-lock.json untouched (the sandbox npm may be
 # older than the one that wrote it). Its preinstall script re-runs
